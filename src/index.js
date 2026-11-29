@@ -125,7 +125,9 @@ const LOGIN_PATH = '/__zjkl_login';
 const IP_GRANT_PATH = '/__ipgrant/';
 const DEFAULT_IP_TTL = 30 * 24 * 60 * 60; // 默认 30 天
 // 构建标识：用于确认浏览器/边缘是否拿到了最新版本（响应头 x-zjkl-build）
-const BUILD = '2026-11-29-a';
+const BUILD = '2026-11-29-d';
+// 超过该体积不写入边缘缓存：写缓存需要 clone 分流，13MB 级别的文件会被拖慢到几百 KB/s
+const CACHE_MAX_BYTES = 100 * 1024 * 1024;
 
 // 按网段登记，而不是按单个 IP：
 // 移动流量/家庭宽带常在同一个地址池内轮换出口 IP，逐 IP 登记会导致频繁重新验证
@@ -547,7 +549,10 @@ async function handleRequest(request, env, ctx) {
       // 超过新鲜期但仍在保留期内的副本，留作回源失败时兜底
       const stored_at = Number(cached_response.headers.get('x-stored-at') || 0) * 1000;
       const fresh = cacheTtlFor(cache_target.pathname, (cached_response.headers.get('content-type') || '').includes('text/html')) * 1000;
-      if (!stored_at || Date.now() - stored_at < fresh) {
+      const hit_size = Number(cached_response.headers.get('content-length') || 0);
+      if (hit_size > CACHE_MAX_BYTES) {
+        // 超大对象不参与缓存：读缓存同样会被节流，直接回源反而更快
+      } else if (!stored_at || Date.now() - stored_at < fresh) {
         const hit_headers = new Headers(cached_response.headers);
         hit_headers.set('x-edge-cache', 'HIT');
         return new Response(cached_response.body, {
@@ -726,7 +731,7 @@ async function handleRequest(request, env, ctx) {
     }
 
     // 写入边缘缓存（仅缓存 GET 200；删除 Set-Cookie，避免把个人会话信息缓存给其他访客）
-    if (can_cache && !has_range && response.status === 200 && ctx) {
+    if (can_cache && !has_range && response.status === 200 && ctx && (!declared_length || declared_length <= CACHE_MAX_BYTES)) {
       const cached_copy = final_response.clone();
       cached_copy.headers.delete('set-cookie');
       // 边缘保留期比新鲜期长 STALE_FACTOR 倍：过期的副本可在回源失败时兜底
